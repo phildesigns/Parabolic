@@ -1,0 +1,42 @@
+name: Build Windows C++ Executable
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout cpp branch
+        uses: actions/checkout@v4
+        with:
+          ref: cpp
+          submodules: recursive
+
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.7.2'
+          modules: 'qtsvg'
+
+      - name: Install vcpkg dependencies
+        run: |
+          vcpkg install boost-date-time libnick --triplet x64-windows
+
+      - name: Configure and Build with CMake
+        run: |
+          cmake -B build -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
+          cmake --build build --config Release --parallel
+
+      - name: Bundle Qt DLLs
+        run: |
+          mkdir dist
+          Copy-Item "build\org.nickvision.tubeconverter.qt\Release\*.exe" -Destination "dist\"
+          Copy-Item "C:\vcpkg\installed\x64-windows\bin\*.dll" -Destination "dist\"
+          windeployqt.exe dist\org.nickvision.tubeconverter.qt.exe
+
+      - name: Upload Executable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Parabolic-cpp-Windows
+          path: dist/

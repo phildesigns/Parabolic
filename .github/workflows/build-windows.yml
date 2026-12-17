@@ -1,42 +1,85 @@
-name: Build Windows C++ Executable
+name: Build Parabolic (Windows)
 
 on:
   workflow_dispatch:
+    inputs:
+      ui_platform:
+        description: "Valeur de -DUI_PLATFORM (qt ou vide pour la version WinUI)"
+        default: "qt"
+        required: false
+      packages:
+        description: "Paquets vcpkg à installer"
+        default: "boost-date-time gtest libnick qtbase qtsvg qttools"
+        required: false
+
+env:
+  VCPKG_DEFAULT_TRIPLET: x64-windows
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - name: Checkout cpp branch
+      - name: Récupérer la branche cpp de Parabolic
         uses: actions/checkout@v4
         with:
+          repository: NickvisionApps/Parabolic
           ref: cpp
           submodules: recursive
 
-      - name: Install Qt 6
-        uses: jurplel/install-qt-action@v4
+      - name: Configurer vcpkg
+        shell: pwsh
+        run: |
+          echo "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+
+      - name: Cache des paquets vcpkg compilés
+        uses: actions/cache@v4
         with:
-          version: '6.7.2'
-          modules: 'qtsvg'
+          path: ~\AppData\Local\vcpkg\archives
+          key: vcpkg-${{ runner.os }}-${{ inputs.packages }}
+          restore-keys: vcpkg-${{ runner.os }}-
 
-      - name: Install vcpkg dependencies
+      - name: Installer les dépendances (peut être long avec Qt)
+        shell: pwsh
         run: |
-          vcpkg install boost-date-time libnick --triplet x64-windows
+          & "$env:VCPKG_ROOT\vcpkg.exe" install ${{ inputs.packages }}.Split(' ') --triplet x64-windows
 
-      - name: Configure and Build with CMake
+      - name: Configurer CMake
+        shell: pwsh
         run: |
-          cmake -B build -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
-          cmake --build build --config Release --parallel
+          $platform = "${{ inputs.ui_platform }}"
+          $args = @("-S", ".", "-B", "build", "-G", "Visual Studio 17 2022", "-A", "x64",
+                    "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake",
+                    "-DVCPKG_TARGET_TRIPLET=x64-windows")
+          if ($platform) { $args += "-DUI_PLATFORM=$platform" }
+          cmake @args
 
-      - name: Bundle Qt DLLs
+      - name: Compiler
+        run: cmake --build build --config Release
+
+      - name: Localiser l'exécutable et déployer les DLL Qt
+        shell: pwsh
         run: |
-          mkdir dist
-          Copy-Item "build\org.nickvision.tubeconverter.qt\Release\*.exe" -Destination "dist\"
-          Copy-Item "C:\vcpkg\installed\x64-windows\bin\*.dll" -Destination "dist\"
-          windeployqt.exe dist\org.nickvision.tubeconverter.qt.exe
+          $exe = Get-ChildItem build -Recurse -Filter *.exe |
+                 Where-Object { $_.FullName -match "Release" -and $_.Name -match "tubeconverter|parabolic" } |
+                 Select-Object -First 1
+          if (-not $exe) { Write-Error "Aucun .exe trouvé"; exit 1 }
+          Write-Host "Exécutable : $($exe.FullName)"
+          $out = "dist"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "$($exe.DirectoryName)\*" $out -Recurse -Force
 
-      - name: Upload Executable Artifact
+          $wdq = Get-ChildItem "$env:VCPKG_ROOT\installed\x64-windows\tools" -Recurse -Filter windeployqt*.exe -ErrorAction SilentlyContinue |
+                 Select-Object -First 1
+          if ($wdq) {
+            & $wdq.FullName --release --no-translations "$out\$($exe.Name)"
+          } else {
+            Write-Host "windeployqt introuvable : copie des DLL vcpkg"
+            Copy-Item "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll" $out -Force
+          }
+
+      - name: Publier l'artefact
         uses: actions/upload-artifact@v4
         with:
-          name: Parabolic-cpp-Windows
+          name: Parabolic-windows-x64
           path: dist/
+          if-no-files-found: error

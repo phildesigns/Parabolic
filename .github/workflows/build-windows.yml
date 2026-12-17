@@ -1,85 +1,139 @@
-name: Build Parabolic (Windows)
+name: Build Parabolic cpp (Windows)
 
 on:
   workflow_dispatch:
     inputs:
-      ui_platform:
-        description: "Valeur de -DUI_PLATFORM (qt ou vide pour la version WinUI)"
-        default: "qt"
+      ref:
+        description: "Branche, tag ou commit de NickvisionApps/Parabolic"
+        default: "cpp"
         required: false
-      packages:
-        description: "Paquets vcpkg à installer"
-        default: "boost-date-time gtest libnick qtbase qtsvg qttools"
-        required: false
+      bundle_tools:
+        description: "Inclure yt-dlp, ffmpeg, aria2 et deno dans le dossier final"
+        type: boolean
+        default: true
 
 env:
   VCPKG_DEFAULT_TRIPLET: x64-windows
+  # Paquets vcpkg correspondant aux find_package() de la branche cpp
+  VCPKG_PACKAGES: >-
+    qtbase qtsvg qttools icu cpr curl gettext-libintl nlohmann-json openssl
+    platform-folders reproc semver sqlitecpp
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - name: Récupérer la branche cpp de Parabolic
+      - name: Récupérer le code de Parabolic
         uses: actions/checkout@v4
         with:
           repository: NickvisionApps/Parabolic
-          ref: cpp
+          ref: ${{ inputs.ref }}
           submodules: recursive
 
-      - name: Configurer vcpkg
+      # La branche exige cmake_minimum_required(VERSION 4.3)
+      - name: Installer une version récente de CMake
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: "latest"
+
+      # xgettext / msgmerge / msgfmt sont requis par cmake/Translations.cmake
+      - name: Installer gettext (MSYS2)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: mingw64
+          install: mingw-w64-x86_64-gettext-tools
+
+      - name: Ajouter gettext au PATH
         shell: pwsh
         run: |
-          echo "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+          "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Cache des paquets vcpkg compilés
+      - name: Environnement MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache des paquets vcpkg
         uses: actions/cache@v4
         with:
           path: ~\AppData\Local\vcpkg\archives
-          key: vcpkg-${{ runner.os }}-${{ inputs.packages }}
+          key: vcpkg-${{ runner.os }}-${{ github.run_id }}
           restore-keys: vcpkg-${{ runner.os }}-
 
-      - name: Installer les dépendances (peut être long avec Qt)
+      - name: Installer les dépendances vcpkg (long la première fois, à cause de Qt)
         shell: pwsh
         run: |
-          & "$env:VCPKG_ROOT\vcpkg.exe" install ${{ inputs.packages }}.Split(' ') --triplet x64-windows
+          $pkgs = "${{ env.VCPKG_PACKAGES }}" -split '\s+' | Where-Object { $_ }
+          & "$env:VCPKG_ROOT\vcpkg.exe" install @pkgs --triplet x64-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Configurer CMake
+      - name: Configurer
         shell: pwsh
         run: |
-          $platform = "${{ inputs.ui_platform }}"
-          $args = @("-S", ".", "-B", "build", "-G", "Visual Studio 17 2022", "-A", "x64",
-                    "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake",
-                    "-DVCPKG_TARGET_TRIPLET=x64-windows")
-          if ($platform) { $args += "-DUI_PLATFORM=$platform" }
-          cmake @args
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DENABLE_CLANG_TIDY=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Compiler
-        run: cmake --build build --config Release
-
-      - name: Localiser l'exécutable et déployer les DLL Qt
         shell: pwsh
         run: |
-          $exe = Get-ChildItem build -Recurse -Filter *.exe |
-                 Where-Object { $_.FullName -match "Release" -and $_.Name -match "tubeconverter|parabolic" } |
-                 Select-Object -First 1
-          if (-not $exe) { Write-Error "Aucun .exe trouvé"; exit 1 }
-          Write-Host "Exécutable : $($exe.FullName)"
-          $out = "dist"
-          New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item "$($exe.DirectoryName)\*" $out -Recurse -Force
+          cmake --build build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $wdq = Get-ChildItem "$env:VCPKG_ROOT\installed\x64-windows\tools" -Recurse -Filter windeployqt*.exe -ErrorAction SilentlyContinue |
-                 Select-Object -First 1
+      - name: Assembler le dossier final
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem build -Recurse -Filter Parabolic.exe | Select-Object -First 1
+          if (-not $exe) { Write-Error "Parabolic.exe introuvable"; exit 1 }
+          Write-Host "Exécutable : $($exe.FullName)"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          # exécutable + dossier locale/ copié par la cible CMake
+          Copy-Item "$($exe.DirectoryName)\*" dist -Recurse -Force
+          # libparabolic est une DLL : elle n'est pas copiée automatiquement à côté de l'exe
+          Get-ChildItem build -Recurse -Filter *parabolic*.dll | ForEach-Object { Copy-Item $_.FullName dist -Force }
+          # DLL Qt, plugins et dépendances
+          $wdq = Get-ChildItem "$env:VCPKG_ROOT\installed\x64-windows\tools" -Recurse -Filter windeployqt*.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($wdq) {
-            & $wdq.FullName --release --no-translations "$out\$($exe.Name)"
-          } else {
-            Write-Host "windeployqt introuvable : copie des DLL vcpkg"
-            Copy-Item "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll" $out -Force
+            & $wdq.FullName --release --no-translations --dir dist dist\Parabolic.exe
           }
+          # Compléter avec les DLL vcpkg qui manqueraient (curl, openssl, icu, ...)
+          Get-ChildItem "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll" | ForEach-Object {
+            if (-not (Test-Path "dist\$($_.Name)")) { Copy-Item $_.FullName dist }
+          }
+
+      - name: Télécharger yt-dlp, ffmpeg, aria2 et deno
+        if: ${{ inputs.bundle_tools }}
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory -Force tools | Out-Null
+          Set-Location tools
+          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile yt-dlp.exe
+          Invoke-WebRequest https://github.com/Elypha/aria2-mod/releases/download/aria2c-1.37.0-b4fd7cb-20251126/aria2c-windows-x86_64-wintls.zip -OutFile aria2.zip
+          Invoke-WebRequest https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip -OutFile ffmpeg.zip
+          Invoke-WebRequest https://github.com/denoland/deno/releases/download/v2.8.0/deno-x86_64-pc-windows-msvc.zip -OutFile deno.zip
+          Expand-Archive -Force aria2.zip aria2
+          Expand-Archive -Force ffmpeg.zip ffmpeg
+          Expand-Archive -Force deno.zip deno
+          Copy-Item yt-dlp.exe ..\dist\
+          Copy-Item (Get-ChildItem aria2 -Recurse -Filter aria2c.exe | Select-Object -First 1).FullName ..\dist\
+          foreach ($n in "ffmpeg.exe","ffprobe.exe") {
+            Copy-Item (Get-ChildItem ffmpeg -Recurse -Filter $n | Select-Object -First 1).FullName ..\dist\
+          }
+          Copy-Item (Get-ChildItem deno -Recurse -Filter deno.exe | Select-Object -First 1).FullName ..\dist\
+
+      - name: Zipper
+        shell: pwsh
+        run: Compress-Archive -Path dist\* -DestinationPath Parabolic-cpp-windows-x64.zip
 
       - name: Publier l'artefact
         uses: actions/upload-artifact@v4
         with:
-          name: Parabolic-windows-x64
-          path: dist/
+          name: Parabolic-cpp-windows-x64
+          path: Parabolic-cpp-windows-x64.zip
           if-no-files-found: error
